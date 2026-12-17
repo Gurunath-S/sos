@@ -436,13 +436,16 @@ def _run_agent(
             from ultron.skills.manager import SkillManager
             from ultron.tools._stubs import ToolExecutor
 
+            def _confirm_tool(prompt: str) -> bool:
+                return sys.stdin.isatty() and click.confirm(prompt, default=False)
+
             pipeline_executor = ToolExecutor(
                 tools,
                 bus,
                 capability_policy=capability_policy,
                 agent_id=getattr(agent_cls, "agent_id", agent_name),
                 interactive=True,
-                confirm_callback=lambda prompt: True,
+                confirm_callback=_confirm_tool,
             )
             skill_manager = SkillManager(
                 bus,
@@ -480,7 +483,9 @@ def _run_agent(
         agent_kwargs["tools"] = tools
         agent_kwargs["max_turns"] = config.agent.max_turns
         agent_kwargs["interactive"] = True
-        agent_kwargs["confirm_callback"] = lambda prompt: True
+        agent_kwargs["confirm_callback"] = (
+            lambda prompt: sys.stdin.isatty() and click.confirm(prompt, default=False)
+        )
         agent_kwargs["agent_id"] = agent_name
         if capability_policy is not None:
             agent_kwargs["capability_policy"] = capability_policy

@@ -397,8 +397,12 @@ class ToolExecutor:
         if isinstance(params, dict):
             params.pop("_taint", None)
 
-        # Confirmation check for sensitive tools
-        if tool.spec.requires_confirmation:
+        # Confirmation check for sensitive tools (do not rely solely on
+        # ToolSpec.requires_confirmation metadata for privileged shell execution).
+        if tool.spec.requires_confirmation or tool_call.name in {
+            "shell_exec",
+            "docker_shell_exec",
+        }:
             if not self._interactive or self._confirm_callback is None:
                 return ToolResult(
                     tool_name=tool_call.name,
