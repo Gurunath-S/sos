@@ -391,6 +391,18 @@ def _api_healthy(port: int, timeout: float = 3.0) -> bool:
         return False
 
 
+def _wait_for_api(port: int, timeout: float = 30.0) -> bool:
+    """Wait for a newly launched API daemon to answer ``/health`` or exit."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _api_healthy(port, 1.0):
+            return True
+        if not _daemon_pid_alive(port):
+            return False
+        time.sleep(0.25)
+    return _api_healthy(port, 1.0)
+
+
 def _daemon_pid_alive(port: int, *, require_ready: bool = False) -> bool:
     """Whether the daemon registered on *port* is still a live process.
 
@@ -526,6 +538,9 @@ def gui(frontend_port: int, api_port: int, no_server: bool, no_browser: bool) ->
         )
         if server.returncode != 0:
             raise click.ClickException("Could not start the Ultron API server.")
+        # Wait for Uvicorn to bind before starting Vite/opening the browser so
+        # initial HUD requests do not hit ECONNREFUSED proxy errors.
+        _wait_for_api(api_port)
 
     env = os.environ.copy()
     # Let browser requests use Vite's same-origin proxy at any frontend port.
