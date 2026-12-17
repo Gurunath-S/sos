@@ -53,7 +53,23 @@ class NIMEngine(InferenceEngine):
         self._host = (host or env_host or self._default_host).rstrip("/")
         self.is_cloud = not _host_is_local(self._host)
 
-        api_key = os.environ.get("NIM_API_KEY", "")
+        api_key = (
+            os.environ.get("NIM_API_KEY")
+            or os.environ.get("NVIDIA_API_KEY")
+            or ""
+        )
+        if not api_key:
+            try:
+                from dotenv import load_dotenv
+
+                load_dotenv()
+                api_key = (
+                    os.environ.get("NIM_API_KEY")
+                    or os.environ.get("NVIDIA_API_KEY")
+                    or ""
+                )
+            except ImportError:
+                pass
         self._api_key = api_key if api_key else None
 
         headers = {}
@@ -74,6 +90,33 @@ class NIMEngine(InferenceEngine):
             headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
 
+    def _build_payload(
+        self,
+        messages: Sequence[Message],
+        *,
+        model: str,
+        temperature: float,
+        max_tokens: int,
+        stream: bool,
+        kwargs: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Build OpenAI-compatible chat payload for NIM."""
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": messages_to_dicts(messages),
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": stream,
+            **kwargs,
+        }
+        if "tools" in payload and "tool_choice" not in payload:
+            payload["tool_choice"] = "auto"
+        # Nemotron models emit hidden reasoning_content that can exhaust small
+        # max_tokens budgets unless reasoning_effort is explicitly requested.
+        if "nemotron" in model.lower() and "reasoning_effort" not in payload:
+            payload["reasoning_effort"] = os.environ.get("NIM_REASONING", "none").strip() or "none"
+        return payload
+
     def generate(
         self,
         messages: Sequence[Message],
@@ -83,16 +126,14 @@ class NIMEngine(InferenceEngine):
         max_tokens: int = 1024,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {
-            "model": model,
-            "messages": messages_to_dicts(messages),
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "stream": False,
-            **kwargs,
-        }
-        if "tools" in payload and "tool_choice" not in payload:
-            payload["tool_choice"] = "auto"
+        payload = self._build_payload(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=False,
+            kwargs=kwargs,
+        )
         try:
             url = f"{self._api_prefix}/chat/completions"
             resp = self._client.post(url, json=payload, headers=self._get_headers())
@@ -154,16 +195,14 @@ class NIMEngine(InferenceEngine):
         max_tokens: int = 1024,
         **kwargs: Any,
     ) -> AsyncIterator[str]:
-        payload: Dict[str, Any] = {
-            "model": model,
-            "messages": messages_to_dicts(messages),
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "stream": True,
-            **kwargs,
-        }
-        if "tools" in payload and "tool_choice" not in payload:
-            payload["tool_choice"] = "auto"
+        payload = self._build_payload(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=True,
+            kwargs=kwargs,
+        )
         try:
             url = f"{self._api_prefix}/chat/completions"
             async with httpx.AsyncClient(
@@ -211,17 +250,14 @@ class NIMEngine(InferenceEngine):
         **kwargs: Any,
     ) -> AsyncIterator["StreamChunk"]:
         """Yield StreamChunks with content, tool_calls, and finish_reason."""
-        msg_dicts = messages_to_dicts(messages)
-        payload: Dict[str, Any] = {
-            "model": model,
-            "messages": msg_dicts,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "stream": True,
-            **kwargs,
-        }
-        if "tools" in payload and "tool_choice" not in payload:
-            payload["tool_choice"] = "auto"
+        payload = self._build_payload(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=True,
+            kwargs=kwargs,
+        )
         try:
             url = f"{self._api_prefix}/chat/completions"
             async with httpx.AsyncClient(
@@ -286,11 +322,18 @@ class NIMEngine(InferenceEngine):
         data = resp.json()
         return [m["id"] for m in data.get("data", [])]
 
+    def can_serve(self, model: str) -> bool:
+        """Hosted NIM requires an API key; self-hosted NIM is always callable."""
+        if self.is_cloud and not self._api_key:
+            return False
+        return True
+
     def health(self) -> bool:
+        probe_timeout = 5.0 if self.is_cloud else 2.0
         try:
             resp = self._client.get(
                 f"{self._api_prefix}/health/ready",
-                timeout=2.0,
+                timeout=probe_timeout,
                 headers=self._get_headers(),
             )
             if resp.status_code == 200:
@@ -300,7 +343,7 @@ class NIMEngine(InferenceEngine):
         try:
             resp = self._client.get(
                 f"{self._api_prefix}/models",
-                timeout=2.0,
+                timeout=probe_timeout,
                 headers=self._get_headers(),
             )
             return resp.status_code == 200
