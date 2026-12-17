@@ -164,6 +164,7 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
     use_server_agent = (
         agent is not None
         and not request_body.tools
+        and not request_body.response_format
         and (not request_body.stream or bool(getattr(agent, "_tools", None)))
     )
 
@@ -528,6 +529,8 @@ def _handle_direct(
     kwargs: dict[str, Any] = {}
     if req.tools:
         kwargs["tools"] = req.tools
+    if req.response_format:
+        kwargs["response_format"] = req.response_format
     if bus:
         from ultron.telemetry.instrumented_engine import InstrumentedEngine
         from ultron.telemetry.wrapper import instrumented_generate
@@ -885,12 +888,15 @@ async def _handle_stream_tools(
 
         finish_reason = "stop"
         try:
+            stream_kwargs: dict[str, Any] = {"tools": req.tools}
+            if req.response_format:
+                stream_kwargs["response_format"] = req.response_format
             async for sc in engine.stream_full(
                 messages,
                 model=model,
                 temperature=req.temperature,
                 max_tokens=req.max_tokens,
-                tools=req.tools,
+                **stream_kwargs,
             ):
                 if sc.content:
                     full_content += sc.content
@@ -1049,7 +1055,11 @@ async def _handle_stream(
                     _inner = getattr(engine, "_inner", engine)
                     if isinstance(_inner, MultiEngine):
                         _routed = _inner._engine_for(model)
-                        if _routed is not None and getattr(_routed, "is_cloud", False):
+                        if (
+                            _routed is not None
+                            and getattr(_routed, "is_cloud", False)
+                            and getattr(_routed, "engine_id", None) != "nim"
+                        ):
                             _use_local_fallback = True
                 except Exception:
                     pass
@@ -1059,11 +1069,15 @@ async def _handle_stream(
                         model, messages, req.temperature, req.max_tokens
                     )
                 else:
+                    stream_kwargs: dict[str, Any] = {}
+                    if req.response_format:
+                        stream_kwargs["response_format"] = req.response_format
                     token_iter = engine.stream(
                         messages,
                         model=model,
                         temperature=req.temperature,
                         max_tokens=req.max_tokens,
+                        **stream_kwargs,
                     )
             async for token in token_iter:
                 full_content += token

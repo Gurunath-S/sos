@@ -6,6 +6,13 @@ import sys
 
 import click
 
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
 import ultron
 from ultron.cli.scan_cmd import scan
 
