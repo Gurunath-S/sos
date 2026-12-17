@@ -1,3 +1,4 @@
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
@@ -13,6 +14,9 @@ build/
 .venv/
 venv/
 env/
+.env
+.env.*
+!.env.example
 
 # IDE
 .idea/
@@ -39,6 +43,7 @@ Thumbs.db
 # Secrets
 .env
 .env.*
+api.txt
 # ...but keep checked-in example/templates (never contain real secrets)
 !.env.example
 !**/.env.example
