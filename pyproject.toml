@@ -14,7 +14,7 @@ readme = "README.md"
 requires-python = ">=3.11,<3.14"
 license = {text = "Apache-2.0"}
 authors = [
-    {name = "Nitish"},
+    {name = "G"},
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -52,6 +52,7 @@ dependencies = [
     # IANA time-zone fallback for Windows and minimal container images.
     "tzdata>=2025.3",
     "websockets>=15.0.1",
+    "python-dotenv>=1.2.2",
 ]
 
 [project.optional-dependencies]
