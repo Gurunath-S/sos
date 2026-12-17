@@ -140,6 +140,11 @@ class SecretScanner(_RegexScanner):
             ThreatLevel.CRITICAL,
             "OpenAI API key",
         ),
+        "nvidia_key": (
+            r"nvapi-[A-Za-z0-9_-]{20,}",
+            ThreatLevel.CRITICAL,
+            "NVIDIA API key",
+        ),
         "anthropic_key": (
             r"sk-ant-[A-Za-z0-9_-]{20,}",
             ThreatLevel.CRITICAL,

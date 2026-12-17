@@ -10,6 +10,7 @@ DEFAULT_SENSITIVE_PATTERNS: frozenset[str] = frozenset(
         ".env",
         ".env.*",
         "*.env",
+        "api.txt",
         ".secret",
         "*.secrets",
         "credentials.*",
