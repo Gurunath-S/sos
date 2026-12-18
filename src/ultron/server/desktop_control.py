@@ -16,6 +16,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as w
 import re
+import sys
 import time
 from typing import Any, NamedTuple
 
@@ -130,8 +131,9 @@ _VK = {
 }
 _VK.update({f"f{i}": 0x6F + i for i in range(1, 13)})
 
-_user32 = ctypes.windll.user32
-_kernel32 = ctypes.windll.kernel32
+_windll = getattr(ctypes, "windll", None)
+_user32 = _windll.user32 if _windll else None
+_kernel32 = _windll.kernel32 if _windll else None
 
 
 # -- real input --------------------------------------------------------------------
@@ -382,6 +384,8 @@ def _find(win: Any, name: str) -> _El | None:
 
 
 def run(name: str, args: dict[str, Any], said: str) -> Any:
+    if sys.platform != "win32":
+        return "Desktop UI control is only supported on Windows."
     import uiautomation as auto
 
     with auto.UIAutomationInitializerInThread():
@@ -454,6 +458,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 
 
 def execute(action: str, args: dict[str, Any]) -> str:
+    if sys.platform != "win32":
+        return "Desktop UI control is only supported on Windows."
     import uiautomation as auto
 
     with auto.UIAutomationInitializerInThread():
