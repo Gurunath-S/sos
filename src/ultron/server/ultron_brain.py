@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import smtplib
+import sys
 import time
 from datetime import datetime
 from email.header import decode_header, make_header
@@ -30,12 +31,52 @@ from pydantic import BaseModel, Field
 
 from ultron.server.ultron_safety import log_action, recent_actions, redact
 
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
 logger = logging.getLogger(__name__)
 
 OMNIROUTE = os.environ.get("OMNIROUTE_URL", "http://127.0.0.1:20128").rstrip("/")
 CLOUD_MODEL = "ultron-free"
+NVIDIA_BASE_URL = (
+    os.environ.get("NIM_HOST", "https://integrate.api.nvidia.com")
+    .rstrip("/")
+    .removesuffix("/v1")
+)
+NVIDIA_MODEL = os.environ.get(
+    "ULTRON_PRIMARY_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b"
+)
 LOCAL_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 LOCAL_MODEL = os.environ.get("OMNIROUTE_LOCAL_FALLBACK", "qwen3.5:2b")
+
+
+def _nvidia_api_key() -> str:
+    """Read NVIDIA credentials from process environment (never logged)."""
+    return (
+        os.environ.get("NVIDIA_API_KEY")
+        or os.environ.get("NIM_API_KEY")
+        or ""
+    ).strip()
+
+
+def _cloud_targets() -> list[tuple[str, str, dict[str, str]]]:
+    """Ordered cloud completion endpoints: NVIDIA Nemotron primary, then OmniRoute."""
+    targets: list[tuple[str, str, dict[str, str]]] = []
+    api_key = _nvidia_api_key()
+    if api_key:
+        targets.append(
+            (
+                f"{NVIDIA_BASE_URL}/v1/chat/completions",
+                NVIDIA_MODEL,
+                {"Authorization": f"Bearer {api_key}"},
+            )
+        )
+    targets.append((f"{OMNIROUTE}/v1/chat/completions", CLOUD_MODEL, {}))
+    return targets
 
 _YES = re.compile(
     r"^\s*(yes|yeah|yep|yup|ok(ay)?|sure|send( it| now)?|go ahead|confirm(ed)?|do it|"
@@ -361,11 +402,20 @@ def _env_disabled(name: str) -> bool:
 
 
 def desktop_control_enabled() -> bool:
+    # desktop_control uses Windows UI Automation (ctypes.wintypes / user32).
+    if sys.platform != "win32":
+        return False
     return not _env_disabled("ULTRON_DISABLE_DESKTOP_CONTROL")
 
 
+def _env_enabled(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _bugbounty_enabled() -> bool:
-    return not _env_disabled("ULTRON_DISABLE_BUGBOUNTY")
+    if _env_disabled("ULTRON_DISABLE_BUGBOUNTY"):
+        return False
+    return _env_enabled("ULTRON_ENABLE_BUGBOUNTY")
 
 
 def _guard_prompt() -> str:
@@ -411,13 +461,29 @@ def persona(text: str) -> str:
     return OmniRouteEngine._persona(text)
 
 
+def _redact_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Redact credentials/secrets from outgoing model prompt messages."""
+    sanitized: list[dict[str, Any]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, str):
+            sanitized.append({**msg, "content": redact(content)})
+        else:
+            sanitized.append(msg)
+    return sanitized
+
+
 def _local(messages: list[dict[str, Any]]) -> dict[str, Any]:
+    safe_messages = _redact_messages(
+        [m for m in messages if m.get("role") != "tool"]
+    )
     r = httpx.post(
         f"{LOCAL_URL}/v1/chat/completions",
         json={
             "model": LOCAL_MODEL,
-            "messages": [m for m in messages if m.get("role") != "tool"],
+            "messages": safe_messages,
             "max_tokens": 700,
+            "reasoning_effort": "none",
         },
         timeout=120,
     )
@@ -426,86 +492,111 @@ def _local(messages: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
-    """One non-streamed completion: cloud combo first, local model as backup."""
-    body: dict[str, Any] = {
-        "model": CLOUD_MODEL,
-        "messages": messages,
+    """One non-streamed completion: cloud primary (NVIDIA/OmniRoute), local Ollama backup."""
+    safe_messages = _redact_messages(messages)
+    base_body: dict[str, Any] = {
+        "messages": safe_messages,
         "max_tokens": 700,
         "reasoning_effort": "none",
     }
     if tools:
-        body["tools"] = _tools()
-    try:
-        r = httpx.post(f"{OMNIROUTE}/v1/chat/completions", json=body, timeout=60)
-        r.raise_for_status()
-        return r.json()["choices"][0]["message"]
-    except Exception as exc:
-        logger.warning(
-            "Cloud brain failed (%s); using local %s without tools", exc, LOCAL_MODEL
-        )
-        return _local(messages)
+        base_body["tools"] = _tools()
+    last_exc: Exception | None = None
+    for url, model, headers in _cloud_targets():
+        try:
+            r = httpx.post(
+                url,
+                json={"model": model, **base_body},
+                headers=headers,
+                timeout=60,
+            )
+            r.raise_for_status()
+            msg = r.json()["choices"][0]["message"]
+            return {
+                "role": msg.get("role", "assistant"),
+                "content": msg.get("content") or "",
+                "tool_calls": msg.get("tool_calls"),
+            }
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("Cloud brain target %s (%s) failed: %s", model, url, exc)
+    logger.warning(
+        "Cloud brain failed (%s); using local %s without tools", last_exc, LOCAL_MODEL
+    )
+    return _local(safe_messages)
 
-
+  
 def _chat_stream(messages: list[dict[str, Any]]):  # -> Generator[str, None, dict]
     """Streamed completion with tools: yields text deltas, returns the full
-    message (content + tool_calls). Local model if the cloud fails first."""
-    body = {
-        "model": CLOUD_MODEL,
-        "messages": messages,
+    message (content + tool_calls). Local model if cloud targets fail first."""
+    safe_messages = _redact_messages(messages)
+    base_body: dict[str, Any] = {
+        "messages": safe_messages,
         "max_tokens": 700,
         "reasoning_effort": "none",
         "stream": True,
         "tools": _tools(),
     }
-    content, calls = "", {}
-    try:
-        with httpx.stream(
-            "POST", f"{OMNIROUTE}/v1/chat/completions", json=body, timeout=60
-        ) as r:
-            r.raise_for_status()
-            for line in r.iter_lines():
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    break
-                choice = (json.loads(data).get("choices") or [{}])[0]
-                delta = choice.get("delta") or choice.get("message") or {}
-                if delta.get("content"):
-                    content += delta["content"]
-                    yield delta["content"]
-                for tc in delta.get("tool_calls") or []:
-                    slot = calls.setdefault(
-                        tc.get("index", len(calls)),
-                        {
-                            "id": "",
-                            "type": "function",
-                            "function": {"name": "", "arguments": ""},
-                        },
-                    )
-                    fn = tc.get("function") or {}
-                    slot["id"] = tc.get("id") or slot["id"]
-                    slot["function"]["name"] = (
-                        slot["function"]["name"] or fn.get("name") or ""
-                    )
-                    slot["function"]["arguments"] += fn.get("arguments") or ""
-    except Exception as exc:
-        if content or calls:
-            raise
-        logger.warning(
-            "Cloud brain stream failed (%s); using local %s without tools",
-            exc,
-            LOCAL_MODEL,
-        )
-        msg = _local(messages)
-        if msg.get("content"):
-            yield msg["content"]
-        return msg
-    return {
-        "role": "assistant",
-        "content": content,
-        "tool_calls": [calls[k] for k in sorted(calls)] or None,
-    }
+    last_exc: Exception | None = None
+    for url, model, headers in _cloud_targets():
+        content, calls = "", {}
+        try:
+            with httpx.stream(
+                "POST",
+                url,
+                json={"model": model, **base_body},
+                headers=headers,
+                timeout=60,
+            ) as r:
+                r.raise_for_status()
+                for line in r.iter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    choice = (json.loads(data).get("choices") or [{}])[0]
+                    delta = choice.get("delta") or choice.get("message") or {}
+                    # Only expose final-answer content, never reasoning_content.
+                    if delta.get("content"):
+                        content += delta["content"]
+                        yield delta["content"]
+                    for tc in delta.get("tool_calls") or []:
+                        slot = calls.setdefault(
+                            tc.get("index", len(calls)),
+                            {
+                                "id": "",
+                                "type": "function",
+                                "function": {"name": "", "arguments": ""},
+                            },
+                        )
+                        fn = tc.get("function") or {}
+                        slot["id"] = tc.get("id") or slot["id"]
+                        slot["function"]["name"] = (
+                            slot["function"]["name"] or fn.get("name") or ""
+                        )
+                        slot["function"]["arguments"] += fn.get("arguments") or ""
+            return {
+                "role": "assistant",
+                "content": content,
+                "tool_calls": [calls[k] for k in sorted(calls)] or None,
+            }
+        except Exception as exc:
+            if content or calls:
+                raise
+            last_exc = exc
+            logger.warning(
+                "Cloud brain stream target %s (%s) failed: %s", model, url, exc
+            )
+    logger.warning(
+        "Cloud brain stream failed (%s); using local %s without tools",
+        last_exc,
+        LOCAL_MODEL,
+    )
+    msg = _local(messages)
+    if msg.get("content"):
+        yield msg["content"]
+    return msg
 
 
 def _run_tool(conv: str, name: str, args: dict[str, Any], said: str = "") -> str:

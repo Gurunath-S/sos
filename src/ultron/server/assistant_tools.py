@@ -46,10 +46,9 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 LOCAL_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 VISION_MODEL = os.environ.get("ULTRON_VISION_MODEL", "qwen3.5:2b")
-# Loading the model takes ~17-50 s; kept loaded it answers in ~5 s. It holds
-# ~2.7 GB of the GPU's 4 GB while loaded. ponytail: "-1" (always loaded) by
-# default; set ULTRON_VISION_KEEP=30m to free the GPU for games after 30 idle minutes.
-VISION_KEEP: Any = os.environ.get("ULTRON_VISION_KEEP", "-1")
+# Keep the local model unloaded after idle periods (default 5m) so 8 GB RAM
+# hosts do not pin ~2.5 GB indefinitely.
+VISION_KEEP: Any = os.environ.get("ULTRON_VISION_KEEP", "5m")
 VISION_KEEP = (
     int(VISION_KEEP) if VISION_KEEP.lstrip("-").isdigit() else VISION_KEEP
 )  # Ollama wants -1 as a number
@@ -325,8 +324,8 @@ def _warm_vision() -> None:
                 "model": VISION_MODEL,
                 "keep_alive": VISION_KEEP,
                 "options": {
-                    "num_ctx": 8192,
-                    "num_gpu": int(os.environ.get("ULTRON_NUM_GPU", "999")),
+                    "num_ctx": int(os.environ.get("ULTRON_OLLAMA_NUM_CTX", "4096")),
+                    "num_gpu": int(os.environ.get("ULTRON_NUM_GPU", "0")),
                 },
             },
             timeout=180,
@@ -337,9 +336,15 @@ def _warm_vision() -> None:
 
 def start() -> None:
     threading.Thread(target=_scheduler, name="ultron-scheduler", daemon=True).start()
-    threading.Thread(
-        target=_warm_vision, name="ultron-warm-vision", daemon=True
-    ).start()
+    if os.environ.get("ULTRON_PRELOAD_VISION", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        threading.Thread(
+            target=_warm_vision, name="ultron-warm-vision", daemon=True
+        ).start()
 
 
 # -- calendar ---------------------------------------------------------------------
@@ -401,7 +406,11 @@ def calendar_events(day: str | None = "today", days: int = 1) -> list[dict[str, 
 def read_screen(question: str) -> str:
     from PIL import ImageGrab
 
-    img = ImageGrab.grab()
+    try:
+        img = ImageGrab.grab()
+    except OSError as exc:
+        logger.warning("Screen capture unavailable: %s", exc)
+        return "Screen capture is blocked or unavailable in this desktop session."
     # ponytail: 896 px reads ~5 s warm on a GTX 1650 (1280 px: ~9 s); first use adds model load time.
     img.thumbnail((896, 896))
     buf = io.BytesIO()
@@ -415,8 +424,8 @@ def read_screen(question: str) -> str:
             "think": False,
             "keep_alive": VISION_KEEP,
             "options": {
-                "num_ctx": 8192,
-                "num_gpu": int(os.environ.get("ULTRON_NUM_GPU", "999")),
+                "num_ctx": int(os.environ.get("ULTRON_OLLAMA_NUM_CTX", "4096")),
+                "num_gpu": int(os.environ.get("ULTRON_NUM_GPU", "0")),
             },
             "messages": [
                 {
@@ -463,7 +472,7 @@ _SKIP_DIRS = {
     "$RECYCLE.BIN",
 }
 _SECRET_FILE = re.compile(
-    r"(\.env$|\.pem$|\.key$|\.pfx$|\.p12$|\.kdbx$|id_rsa|id_ed25519|password|passwd|secret|"
+    r"(\.env$|\.pem$|\.key$|\.pfx$|\.p12$|\.kdbx$|^api\.txt$|id_rsa|id_ed25519|password|passwd|secret|"
     r"credential|wallet|seed|recovery|cloud-keys|token)",
     re.I,
 )
@@ -546,21 +555,132 @@ def _show(p: Path) -> str:
         return p.name
 
 
-def _clipboard() -> str:
-    r = subprocess.run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw",
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=10,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+def _open_path(path: str) -> None:
+    if os.name == "nt":
+        os.startfile(path)  # noqa: S606 -- validated/user-approved file path
+        return
+    opener = shutil.which("xdg-open")
+    if not opener:
+        raise RuntimeError("xdg-open is not installed")
+    subprocess.Popen(
+        [opener, path],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
-    return (r.stdout or "").strip()
+
+
+def _clipboard() -> str:
+    if os.name == "nt":
+        r = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return (r.stdout or "").strip()
+
+    candidates: list[list[str]] = []
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+        candidates.append(["wl-paste", "--no-newline"])
+    if shutil.which("xclip"):
+        candidates.append(["xclip", "-o", "-selection", "clipboard"])
+    if shutil.which("xsel"):
+        candidates.append(["xsel", "-ob"])
+    for cmd in candidates:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            return (r.stdout or "").strip()
+    return ""
+
+
+def _linux_media_control(action: str, level: int | None = None) -> str:
+    """Control playback (playerctl) and audio volume (wpctl/pactl) on Linux."""
+    mpris = {
+        "play_pause": "play-pause",
+        "next": "next",
+        "previous": "previous",
+        "stop": "stop",
+    }
+    if action in mpris:
+        if not shutil.which("playerctl"):
+            return "Media playback control requires playerctl, which is not installed."
+        r = subprocess.run(
+            ["playerctl", mpris[action]], capture_output=True, text=True, timeout=5
+        )
+        return (
+            f"Done: {action.replace('_', ' ')}."
+            if r.returncode == 0
+            else (r.stderr or "No active media player found.").strip()
+        )
+
+    wpctl = shutil.which("wpctl")
+    pactl = shutil.which("pactl")
+    if action == "set_volume":
+        pct = max(0, min(int(level or 0), 100))
+        if wpctl:
+            r = subprocess.run(
+                [wpctl, "set-volume", "@DEFAULT_AUDIO_SINK@", f"{pct}%"],
+                capture_output=True,
+                timeout=5,
+            )
+        elif pactl:
+            r = subprocess.run(
+                [pactl, "set-sink-volume", "@DEFAULT_SINK@", f"{pct}%"],
+                capture_output=True,
+                timeout=5,
+            )
+        else:
+            return "Audio volume control requires wpctl or pactl."
+        return f"Volume set to {pct}%." if r.returncode == 0 else "Could not set volume."
+
+    if action in ("volume_up", "volume_down"):
+        delta = "+" if action == "volume_up" else "-"
+        if wpctl:
+            r = subprocess.run(
+                [wpctl, "set-volume", "@DEFAULT_AUDIO_SINK@", f"10%{delta}"],
+                capture_output=True,
+                timeout=5,
+            )
+        elif pactl:
+            r = subprocess.run(
+                [pactl, "set-sink-volume", "@DEFAULT_SINK@", f"{delta}10%"],
+                capture_output=True,
+                timeout=5,
+            )
+        else:
+            return "Audio volume control requires wpctl or pactl."
+        return (
+            f"Volume {'up' if delta == '+' else 'down'} 10%."
+            if r.returncode == 0
+            else "Could not change volume."
+        )
+
+    if action == "mute":
+        if wpctl:
+            r = subprocess.run(
+                [wpctl, "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"],
+                capture_output=True,
+                timeout=5,
+            )
+        elif pactl:
+            r = subprocess.run(
+                [pactl, "set-sink-mute", "@DEFAULT_SINK@", "toggle"],
+                capture_output=True,
+                timeout=5,
+            )
+        else:
+            return "Audio mute requires wpctl or pactl."
+        return "Toggled mute." if r.returncode == 0 else "Could not toggle mute."
+
+    return f"Unknown media action {action}."
 
 
 # -- dispatcher ------------------------------------------------------------------------
@@ -711,6 +831,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 
     if name == "media_control":
         action = str(args.get("action", "")).lower().replace(" ", "_").replace("-", "_")
+        if os.name != "nt":
+            return _linux_media_control(action, args.get("level"))
         if action == "set_volume":
             level = max(0, min(int(args.get("level") or 0), 100))
             _tap(_VK["volume_down"], 50)  # to 0, then up in 2% steps
@@ -726,6 +848,18 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 
     if name == "set_brightness":
         level = max(0, min(int(args.get("level") or 0), 100))
+        if os.name != "nt":
+            bctl = shutil.which("brightnessctl")
+            if not bctl:
+                return "Brightness control requires brightnessctl, which is not installed."
+            r = subprocess.run(
+                [bctl, "set", f"{level}%"], capture_output=True, text=True, timeout=10
+            )
+            return (
+                f"Brightness set to {level}%."
+                if r.returncode == 0
+                else "This screen doesn't allow brightness control."
+            )
         r = subprocess.run(
             [
                 "powershell",
@@ -794,7 +928,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                 "action": "open_file",
                 "args": {"path": str(p)},
             }
-        os.startfile(str(p))  # noqa: S606 -- a non-executable file the user searched for
+        _open_path(str(p))
         return f"Opened {p.name}."
 
     if name == "read_clipboard":
@@ -804,8 +938,13 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         return _untrusted("the clipboard", text or "(the clipboard has no text)")
 
     if name == "lock_pc":
-        ctypes.windll.user32.LockWorkStation()
-        return "PC locked."
+        if os.name == "nt":
+            ctypes.windll.user32.LockWorkStation()
+            return "PC locked."
+        if shutil.which("loginctl"):
+            r = subprocess.run(["loginctl", "lock-session"], capture_output=True, timeout=5)
+            return "PC locked." if r.returncode == 0 else "Could not lock the session."
+        return "Screen locking requires loginctl on Linux."
 
     if name == "power":
         action = str(args.get("action", "")).lower().strip()
@@ -828,7 +967,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 def execute(action: str, args: dict[str, Any]) -> str:
     """Run an action the user approved."""
     if action == "open_file":
-        os.startfile(args["path"])  # noqa: S606 -- approved by the user
+        _open_path(args["path"])
         return f"Opened {Path(args['path']).name}."
     if action == "move_file":
         src = Path(args["path"])
@@ -838,17 +977,30 @@ def execute(action: str, args: dict[str, Any]) -> str:
         shutil.move(str(src), str(dest))
         return f"Moved {src.name} to {args['to']}."
     if action == "power":
+        if os.name == "nt":
+            cmd = {
+                "sleep": ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
+                "restart": ["shutdown", "/r", "/t", "5"],
+                "shut down": ["shutdown", "/s", "/t", "5"],
+            }[args["action"]]
+            subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return (
+                f"Okay, {args['action']} in 5 seconds."
+                if args["action"] != "sleep"
+                else "Going to sleep."
+            )
         cmd = {
-            "sleep": ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
-            "restart": ["shutdown", "/r", "/t", "5"],
-            "shut down": ["shutdown", "/s", "/t", "5"],
+            "sleep": ["systemctl", "suspend"],
+            "restart": ["systemctl", "reboot"],
+            "shut down": ["systemctl", "poweroff"],
         }[args["action"]]
-        subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        return (
-            f"Okay, {args['action']} in 5 seconds."
-            if args["action"] != "sleep"
-            else "Going to sleep."
+        subprocess.Popen(
+            cmd,
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
+        return f"Running {args['action']} now."
     return f"Unknown action {action}"
 
 
