@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import queue
 import re
+import shutil
+import sys
 import threading
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -158,18 +160,27 @@ class _Worker:
             if not hasattr(self, "_pw"):
                 self._pw = sync_playwright().start()
             PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-            self._ctx = self._pw.chromium.launch_persistent_context(
-                str(PROFILE_DIR),
-                channel="msedge",
-                headless=False,
-                no_viewport=True,
-                # Keep Edge's sandbox ON (Playwright disables it by default):
+            channel = (
+                "msedge"
+                if sys.platform == "win32" or shutil.which("microsoft-edge") or shutil.which("msedge")
+                else ("chrome" if shutil.which("google-chrome") else None)
+            )
+            launch_kwargs: dict[str, Any] = {
+                "headless": False,
+                "no_viewport": True,
+                # Keep browser sandbox ON (Playwright disables it by default):
                 # this browser visits untrusted pages.
-                chromium_sandbox=True,
+                "chromium_sandbox": True,
                 # No "Restore pages" bubble after an unclean exit: it's a separate
                 # window that can steal keys meant for the page.
-                args=["--start-maximized", "--hide-crash-restore-bubble"]
+                "args": ["--start-maximized", "--hide-crash-restore-bubble"]
                 + (["--auto-open-devtools-for-tabs"] if devtools else []),
+            }
+            if channel:
+                launch_kwargs["channel"] = channel
+            self._ctx = self._pw.chromium.launch_persistent_context(
+                str(PROFILE_DIR),
+                **launch_kwargs,
             )
             self._devtools = devtools
             # One clean tab: drop tabs restored from the last session so Ultron
@@ -211,6 +222,8 @@ def _w() -> _Worker:
 
 def _ultron_edge_hwnd() -> int | None:
     """Top-level window of the Ultron Edge (the msedge process using PROFILE_DIR)."""
+    if sys.platform != "win32":
+        return None
     import ctypes
     import ctypes.wintypes as w
 
