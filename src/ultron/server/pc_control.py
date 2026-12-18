@@ -13,6 +13,10 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
+import subprocess
+import sys
+import tempfile
 import time
 import webbrowser
 from pathlib import Path
@@ -132,9 +136,23 @@ _PROTECTED = {
     "llama-server",
     "ultron",
     "msmpeng",
+    "gnome-shell",
+    "gnome-session",
+    "systemd",
+    "dbus-daemon",
+    "pipewire",
+    "wireplumber",
+    "xwayland",
+    "gdm",
+    "pulseaudio",
+    "bash",
+    "zsh",
+    "sshd",
+    "agy",
+    "antigravity",
 }
 
-_ALIASES = {
+_WIN_ALIASES = {
     "chrome": "chrome",
     "google chrome": "chrome",
     "edge": "msedge",
@@ -158,22 +176,128 @@ _ALIASES = {
     "control panel": "control",
 }
 
+_LINUX_ALIASES = {
+    "chrome": "google-chrome",
+    "google chrome": "google-chrome",
+    "firefox": "firefox",
+    "brave": "brave-browser",
+    "edge": "microsoft-edge",
+    "microsoft edge": "microsoft-edge",
+    "notepad": "gnome-text-editor",
+    "text editor": "gnome-text-editor",
+    "calculator": "org.gnome.Calculator",
+    "calc": "org.gnome.Calculator",
+    "file explorer": "org.gnome.Nautilus",
+    "explorer": "org.gnome.Nautilus",
+    "files": "org.gnome.Nautilus",
+    "settings": "org.gnome.Settings",
+    "terminal": "org.gnome.Terminal",
+    "vs code": "code",
+    "vscode": "code",
+    "visual studio code": "code",
+}
+
+_ALIASES = _WIN_ALIASES if os.name == "nt" else _LINUX_ALIASES
+
 
 # -- helpers -------------------------------------------------------------------
 
 
-def _start_menu_shortcuts() -> dict[str, Path]:
-    roots = [
-        Path(os.environ.get("ProgramData", r"C:\ProgramData"))
-        / r"Microsoft\Windows\Start Menu\Programs",
-        Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
+def _linux_desktop_dirs() -> list[Path]:
+    return [
+        Path.home() / ".local/share/applications",
+        Path("/usr/local/share/applications"),
+        Path("/usr/share/applications"),
     ]
-    found: dict[str, Path] = {}
-    for root in roots:
-        if root.exists():
-            for lnk in root.rglob("*.lnk"):
-                found.setdefault(lnk.stem.lower(), lnk)
+
+
+def _desktop_meta(path: Path) -> tuple[str, bool]:
+    """Read (Name, hidden_or_nodisplay) from a freedesktop .desktop file."""
+    name = path.stem
+    hidden = False
+    in_entry = False
+    try:
+        for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if line.startswith("["):
+                in_entry = line == "[Desktop Entry]"
+                continue
+            if not in_entry or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k == "Name" and v:
+                name = v
+            elif k in ("Hidden", "NoDisplay") and v.lower() == "true":
+                hidden = True
+    except OSError:
+        pass
+    return name, hidden
+
+
+def _start_menu_shortcuts() -> dict[str, Path]:
+    if os.name == "nt":
+        roots = [
+            Path(os.environ.get("ProgramData", r"C:\ProgramData"))
+            / r"Microsoft\Windows\Start Menu\Programs",
+            Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
+        ]
+        found: dict[str, Path] = {}
+        for root in roots:
+            if root.exists():
+                for lnk in root.rglob("*.lnk"):
+                    found.setdefault(lnk.stem.lower(), lnk)
+        return found
+
+    found = {}
+    for root in _linux_desktop_dirs():
+        if not root.is_dir():
+            continue
+        for desktop in root.glob("*.desktop"):
+            name, hidden = _desktop_meta(desktop)
+            if hidden:
+                continue
+            found.setdefault(name.lower(), desktop)
+            found.setdefault(desktop.stem.lower(), desktop)
     return found
+
+
+def _launch_app_target(target: str | Path) -> bool:
+    """Launch an app alias target or shortcut path across Windows and Linux."""
+    if os.name == "nt":
+        os.startfile(str(target))  # noqa: S606 -- validated alias or Start Menu shortcut
+        return True
+    if isinstance(target, Path):
+        if shutil.which("gtk-launch") and target.suffix == ".desktop":
+            subprocess.Popen(
+                ["gtk-launch", target.name],
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        return False
+    desktop_id = target if target.endswith(".desktop") else f"{target}.desktop"
+    for root in _linux_desktop_dirs():
+        candidate = root / desktop_id
+        if candidate.is_file() and shutil.which("gtk-launch"):
+            subprocess.Popen(
+                ["gtk-launch", desktop_id],
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+    exe = shutil.which(target)
+    if exe:
+        subprocess.Popen(
+            [exe],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    return False
 
 
 def _match_processes(name: str) -> list[psutil.Process]:
@@ -193,13 +317,21 @@ def _match_processes(name: str) -> list[psutil.Process]:
     return procs
 
 
+def _is_cleanable_temp(st: os.stat_result, older_than: float) -> bool:
+    if not stat.S_ISREG(st.st_mode) or st.st_mtime >= older_than:
+        return False
+    if os.name != "nt" and hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return False
+    return True
+
+
 def _dir_size(path: Path, older_than: float) -> tuple[int, int]:
     size = count = 0
     for root, _dirs, files in os.walk(path):
         for f in files:
             try:
-                st = os.stat(os.path.join(root, f))
-                if st.st_mtime < older_than:
+                st = os.lstat(os.path.join(root, f))
+                if _is_cleanable_temp(st, older_than):
                     size += st.st_size
                     count += 1
             except OSError:
@@ -208,7 +340,13 @@ def _dir_size(path: Path, older_than: float) -> tuple[int, int]:
 
 
 def _temp_dirs() -> list[Path]:
-    dirs = [Path(os.environ.get("TEMP", "")), Path(r"C:\Windows\Temp")]
+    if os.name == "nt":
+        dirs = [Path(os.environ.get("TEMP", "")), Path(r"C:\Windows\Temp")]
+    else:
+        dirs = [
+            Path(tempfile.gettempdir()),
+            Path.home() / ".cache" / "thumbnails",
+        ]
     return [d for d in dict.fromkeys(dirs) if str(d) and d.exists()]
 
 
@@ -220,6 +358,30 @@ _APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved
 
 
 def _startup_entries() -> list[dict[str, Any]]:
+    if os.name != "nt":
+        autostart = Path.home() / ".config" / "autostart"
+        if not autostart.is_dir():
+            return []
+        entries: list[dict[str, Any]] = []
+        for desktop in sorted(autostart.glob("*.desktop")):
+            name, hidden = _desktop_meta(desktop)
+            gnome_on = True
+            try:
+                for line in desktop.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.strip().startswith("X-GNOME-Autostart-enabled="):
+                        gnome_on = line.split("=", 1)[1].strip().lower() != "false"
+            except OSError:
+                pass
+            entries.append(
+                {
+                    "name": name,
+                    "enabled": not hidden and gnome_on,
+                    "scope": "user",
+                    "path": str(desktop),
+                }
+            )
+        return entries
+
     import winreg
 
     out = []
@@ -258,15 +420,13 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
     if name == "open_app":
         target = str(args.get("name", "")).strip()
         key = target.lower()
-        if key in _ALIASES:
-            os.startfile(_ALIASES[key])  # noqa: S606 -- fixed allow-list target
+        if key in _ALIASES and _launch_app_target(_ALIASES[key]):
             return f"Opened {target}."
         lnks = _start_menu_shortcuts()
         hit = lnks.get(key) or next((p for n, p in lnks.items() if key in n), None)
-        if hit:
-            os.startfile(str(hit))  # noqa: S606 -- a Start Menu shortcut
+        if hit and _launch_app_target(hit):
             return f"Opened {hit.stem}."
-        return f"I couldn't find an app called {target} in the Start Menu."
+        return f"I couldn't find an app called {target}."
 
     if name == "open_website":
         raw = str(args.get("url_or_search", "")).strip()[:300]
@@ -292,7 +452,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         }
 
     if name == "system_status":
-        disk = shutil.disk_usage("C:\\")
+        disk_root = "C:\\" if os.name == "nt" else "/"
+        disk = shutil.disk_usage(disk_root)
         mem = psutil.virtual_memory()
         # ponytail: rank by memory only; timing CPU per process took ~10 s on
         # this laptop. Overall CPU % is still reported.
@@ -304,12 +465,13 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             except (psutil.Error, AttributeError):
                 pass
         top = sorted(heavy.items(), key=lambda kv: -kv[1])[:6]
+        disk_prefix = "disk_c" if os.name == "nt" else "disk"
         return {
             "cpu_pct": psutil.cpu_percent(0.3),
             "ram_used_pct": mem.percent,
             "ram_free_gb": round(mem.available / 2**30, 1),
-            "disk_c_free_gb": round(disk.free / 2**30, 1),
-            "disk_c_used_pct": round(disk.used / disk.total * 100),
+            f"{disk_prefix}_free_gb": round(disk.free / 2**30, 1),
+            f"{disk_prefix}_used_pct": round(disk.used / disk.total * 100),
             "top_apps_by_memory": [{"app": n, "ram_mb": round(m)} for n, m in top],
         }
 
@@ -357,9 +519,9 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             return f"{hit['name']} is set for all users; changing it needs administrator rights, so use Task Manager > Startup apps."
         verb = "enable" if enable else "disable"
         return {
-            "confirm": f"I'm about to {verb} {hit['name']} starting with Windows. Say yes to confirm, or cancel.",
+            "confirm": f"I'm about to {verb} {hit['name']} at login. Say yes to confirm, or cancel.",
             "action": "set_startup",
-            "args": {"name": hit["name"], "enabled": enable},
+            "args": {"name": hit["name"], "enabled": enable, "path": hit.get("path", "")},
         }
 
     return f"Unknown PC tool {name}"
@@ -393,8 +555,8 @@ def execute(action: str, args: dict[str, Any]) -> str:
                 for f in files:
                     path = os.path.join(root, f)
                     try:
-                        st = os.stat(path)
-                        if st.st_mtime < cutoff:
+                        st = os.lstat(path)
+                        if _is_cleanable_temp(st, cutoff):
                             os.remove(path)
                             freed += st.st_size
                             deleted += 1
@@ -403,6 +565,22 @@ def execute(action: str, args: dict[str, Any]) -> str:
         return f"Done. Deleted {deleted} temp files and freed about {freed / 2**20:.0f} MB. Files in use were skipped."
 
     if action == "set_startup":
+        if os.name != "nt":
+            path = Path(args.get("path", ""))
+            if not path.is_file():
+                return f"Could not find startup entry for {args['name']}."
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            hidden_val = "false" if args["enabled"] else "true"
+            gnome_val = "true" if args["enabled"] else "false"
+            out_lines = [
+                line
+                for line in lines
+                if not line.strip().startswith(("Hidden=", "X-GNOME-Autostart-enabled="))
+            ]
+            out_lines.extend([f"Hidden={hidden_val}", f"X-GNOME-Autostart-enabled={gnome_val}"])
+            path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+            return f"{args['name']} will {'now' if args['enabled'] else 'no longer'} start at login."
+
         import winreg
 
         flag = (b"\x02" if args["enabled"] else b"\x03") + b"\x00" * 11
