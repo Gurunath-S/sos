@@ -125,3 +125,49 @@ def test_wait_for_port_stops_when_vite_exits() -> None:
     with mock.patch.object(gui_cmd.socket, "create_connection") as connect:
         assert not gui_cmd._wait_for_port(process, "127.0.0.1", 5173)
     connect.assert_not_called()
+
+
+def test_gui_waits_for_launched_api_before_starting_vite(tmp_path: Path) -> None:
+    frontend = tmp_path / "frontend"
+    frontend.mkdir()
+    process = mock.Mock(spec=subprocess.Popen)
+    process.pid = 4321
+    process.poll.return_value = None
+    process.wait.return_value = 0
+    events: list[str] = []
+
+    def healthy_side_effect(*_args) -> bool:
+        # 1st call: initial pre-start check -> False
+        # 2nd call: _wait_for_api poll 1 -> False
+        # 3rd call: _wait_for_api poll 2 -> True (API ready!)
+        # 4th call: post-Vite watch_api check -> True
+        count = events.count("healthy")
+        events.append("healthy")
+        return count >= 2
+
+    def popen_side_effect(*_args, **_kwargs):
+        events.append("popen")
+        return process
+
+    with (
+        mock.patch.object(gui_cmd, "_frontend_dir", return_value=frontend),
+        mock.patch.object(gui_cmd, "_check_frontend_port"),
+        mock.patch.object(gui_cmd, "_ensure_frontend_dependencies"),
+        mock.patch.object(
+            gui_cmd.shutil, "which", side_effect=lambda name: f"/bin/{name}"
+        ),
+        mock.patch.object(
+            gui_cmd.subprocess, "run", return_value=mock.Mock(returncode=0)
+        ),
+        mock.patch.object(gui_cmd.subprocess, "Popen", side_effect=popen_side_effect),
+        mock.patch.object(gui_cmd, "_FrontendOwner"),
+        mock.patch.object(gui_cmd, "_api_healthy", side_effect=healthy_side_effect),
+        mock.patch.object(gui_cmd, "_daemon_pid_alive", return_value=True),
+        mock.patch.object(gui_cmd, "_wait_for_port", return_value=True),
+        mock.patch.object(gui_cmd.time, "sleep"),
+    ):
+        result = CliRunner().invoke(gui_cmd.gui, ["--no-browser"])
+
+    assert result.exit_code == 0, result.output
+    # API became healthy (3rd check) before Vite Popen ran
+    assert events.index("popen") > 2
